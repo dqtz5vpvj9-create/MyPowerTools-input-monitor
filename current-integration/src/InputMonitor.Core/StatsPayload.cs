@@ -126,8 +126,9 @@ public static class StatsPayloadBuilder
         LiveSnapshot live,
         MonitorSettings settings,
         Func<DaySummary, double, MetricsSnapshot> toMetrics,
-        StatsQuery query)
+        StatsQuery query, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var today = EventRepository.DayString(DateTimeOffset.Now);
         var selectedDay = string.IsNullOrWhiteSpace(query.Day) ? today : query.Day;
         var grain = NormalizeGrain(query.Grain);
@@ -145,6 +146,7 @@ public static class StatsPayloadBuilder
             ? live.Metrics
             : toMetrics(repository.DaySummaryFor(headerDay), repository.InteractionSeconds(headerDay));
 
+        cancellationToken.ThrowIfCancellationRequested();
         var (opKinds, activeKinds, includeTrack) = DimensionKinds(dimension);
         double[] hourlyActivity;
         IReadOnlyList<object> perDayActivity;
@@ -168,6 +170,7 @@ public static class StatsPayloadBuilder
             var selectedDate = ParseDay(selectedDay) ?? DateTime.Now.Date;
             for (var offset = 6; offset >= 0; offset--)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var day = selectedDate.AddDays(-offset).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 recent7.Add(new
                 {
@@ -212,6 +215,7 @@ public static class StatsPayloadBuilder
                 .ToArray();
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var apps = repository.AppUsage(rangeStart, rangeEnd)
             .Where(app => categoryFilter is null || app.Category == categoryFilter)
             .Select(app => new
@@ -224,6 +228,7 @@ public static class StatsPayloadBuilder
             })
             .ToArray();
 
+        cancellationToken.ThrowIfCancellationRequested();
         var keyHeat = grain == "day" && dimension == "keyboard" ? repository.KeyHeat(selectedDay) : [];
         var points = grain == "day" ? repository.TrackPoints(selectedDay) : [];
         var screens = TrackHeatMap.FallbackScreens(query);

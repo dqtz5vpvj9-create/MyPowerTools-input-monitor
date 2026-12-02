@@ -14,7 +14,11 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
 {
     private readonly MptAvaloniaSurfaceContext _context;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _routeToken;
+    private readonly object _refreshGate = new();
+    private CancellationTokenSource? _activeRefresh;
     private readonly Timer _refreshTimer;
+    private readonly IDisposable? _eventSubscription;
     private readonly ParamCommand _selectGrain;
     private readonly ParamCommand _selectDimension;
     private string _grain = "day";
@@ -62,6 +66,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         : base("Input Monitor", "本机键盘、鼠标与前台窗口活动统计，并按连续活动提醒休息", ToolSurfaceState.Loading)
     {
         _context = context;
+        _routeToken = _lifetime.Token;
         _today = today ?? (() => DateTime.Today);
         _selectedDate = Today;
         Categories =
@@ -79,25 +84,25 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         _selectGrain = new ParamCommand(value =>
         {
             Grain = value;
-            _ = RefreshAsync(_lifetime.Token);
+            _ = RefreshAsync(_routeToken);
         });
         _selectDimension = new ParamCommand(value =>
         {
             Dimension = value;
-            _ = RefreshAsync(_lifetime.Token);
+            _ = RefreshAsync(_routeToken);
         });
         RestCommand = new MptAsyncRelayCommand(() => RunAsync("input-monitor.rest"), null, "InputMonitorRest");
         PauseCommand = new MptAsyncRelayCommand(TogglePauseAsync, null, "InputMonitorPause");
         CaptureToggleCommand = new MptAsyncRelayCommand(ToggleCaptureAsync, null, "InputMonitorCaptureToggle");
         ClearDataCommand = new MptAsyncRelayCommand(ClearDataAsync, null, "InputMonitorClearData");
-        RefreshCommand = new MptAsyncRelayCommand(() => RefreshAsync(_lifetime.Token), null, "InputMonitorRefresh");
+        RefreshCommand = new MptAsyncRelayCommand(() => RefreshAsync(_routeToken), null, "InputMonitorRefresh");
         PreviousDayCommand = new ParamCommand(_ => ShiftDay(-1));
         NextDayCommand = new ParamCommand(_ => ShiftDay(1));
         TodayCommand = new ParamCommand(unused =>
         {
             _selectedDate = Today;
             NotifyDate();
-            _ = RefreshAsync(_lifetime.Token);
+            _ = RefreshAsync(_routeToken);
         });
         KeyHeat = [];
         Apps = [];
@@ -109,6 +114,10 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
             null,
             Timeout.InfiniteTimeSpan,
             Timeout.InfiniteTimeSpan);
+        _eventSubscription = context.SubscribeEvents?.Invoke(evt =>
+        {
+            if (evt.Type == "stats.changed") OnRefreshTimerTick(null);
+        });
     }
 
     public ObservableCollection<KeyHeatRow> KeyHeat { get; }
@@ -187,7 +196,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
             if (date == _selectedDate) return;
             _selectedDate = date;
             NotifyDate();
-            _ = RefreshAsync(_lifetime.Token);
+            _ = RefreshAsync(_routeToken);
         }
     }
 
@@ -198,7 +207,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         {
             if (SetProperty(ref _selectedCategory, value))
             {
-                _ = RefreshAsync(_lifetime.Token);
+                _ = RefreshAsync(_routeToken);
             }
         }
     }
@@ -238,7 +247,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
     public string WeekAlignedStart { get => _weekAlignedStart; private set => SetProperty(ref _weekAlignedStart, value); }
     public IReadOnlyList<int> TrackCounts { get => _trackCounts; private set => SetProperty(ref _trackCounts, value.ToArray()); }
 
-    public Task InitializeAsync() => RefreshAsync(_lifetime.Token);
+    public Task InitializeAsync() => RefreshAsync(_routeToken);
 
     public void SetRefreshActive(bool isActive)
     {
@@ -264,7 +273,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         if (_wasPaused)
         {
             _wasPaused = false;
-            _ = RefreshAsync(_lifetime.Token);
+            _ = RefreshAsync(_routeToken);
         }
     }
 
@@ -279,7 +288,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         {
             if (Volatile.Read(ref _isRefreshActive) && Volatile.Read(ref _disposed) == 0)
             {
-                _ = RefreshAsync(_lifetime.Token);
+                _ = RefreshAsync(_routeToken);
             }
         });
     }
@@ -292,6 +301,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         }
 
         _isRefreshActive = false;
+        _eventSubscription?.Dispose();
         _refreshTimer.Dispose();
         _lifetime.Cancel();
         _lifetime.Dispose();
@@ -304,7 +314,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
 
         _selectedDate = next;
         NotifyDate();
-        _ = RefreshAsync(_lifetime.Token);
+        _ = RefreshAsync(_routeToken);
     }
 
     private void NotifyDate()
@@ -332,7 +342,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
             var response = await ExecuteAsync(
                     "input-monitor.capture",
                     new JsonObject { ["running"] = next },
-                    _lifetime.Token)
+                    _routeToken)
                 .ConfigureAwait(false);
             if (!response.Success)
             {
@@ -355,14 +365,14 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         await RunOnUiAsync(() => StatusText = "正在清除采集数据…").ConfigureAwait(false);
         try
         {
-            var response = await ExecuteAsync("input-monitor.data.clear", new JsonObject(), _lifetime.Token)
+            var response = await ExecuteAsync("input-monitor.data.clear", new JsonObject(), _routeToken)
                 .ConfigureAwait(false);
             if (!response.Success)
             {
                 throw new InvalidOperationException(response.Error?.Message ?? "清除数据失败。");
             }
 
-            await RefreshAsync(_lifetime.Token).ConfigureAwait(false);
+            await RefreshAsync(_routeToken).ConfigureAwait(false);
             await RunOnUiAsync(() => StatusText = "已清除全部采集数据").ConfigureAwait(false);
         }
         catch (Exception exception)
@@ -390,7 +400,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
             var response = await ExecuteAsync(
                     "input-monitor.pause",
                     new JsonObject { ["paused"] = next },
-                    _lifetime.Token)
+                    _routeToken)
                 .ConfigureAwait(false);
             if (!response.Success)
             {
@@ -421,13 +431,13 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
     {
         try
         {
-            var response = await ExecuteAsync(commandId, args ?? new JsonObject(), _lifetime.Token).ConfigureAwait(false);
+            var response = await ExecuteAsync(commandId, args ?? new JsonObject(), _routeToken).ConfigureAwait(false);
             if (!response.Success)
             {
                 throw new InvalidOperationException(response.Error?.Message ?? "命令失败。");
             }
 
-            await RefreshAsync(_lifetime.Token).ConfigureAwait(false);
+            await RefreshAsync(_routeToken).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -442,9 +452,20 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
             return;
         }
 
-        var generation = Interlocked.Increment(ref _refreshGeneration);
+        var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cancellationToken = request.Token;
+        CancellationTokenSource? previous;
+        int generation;
+        lock (_refreshGate)
+        {
+            generation = ++_refreshGeneration;
+            previous = _activeRefresh;
+            _activeRefresh = request;
+        }
         try
         {
+            if (previous is not null) _ = CancelSupersededAsync(previous);
+            cancellationToken.ThrowIfCancellationRequested();
             var args = new JsonObject
             {
                 ["day"] = _selectedDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
@@ -456,7 +477,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
                 args["category"] = SelectedCategory.Id;
             }
 
-            var response = await ExecuteAsync("input-monitor.stats", args, cancellationToken, boundWait: true).ConfigureAwait(false);
+            var response = await ExecuteAsync("input-monitor.stats", args, cancellationToken).ConfigureAwait(false);
             if (generation != Volatile.Read(ref _refreshGeneration))
             {
                 return;
@@ -500,6 +521,24 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
                     : "暂时无法读取输入统计。请确认输入监控模块已启用，然后重试。");
             }).ConfigureAwait(false);
         }
+        finally
+        {
+            lock (_refreshGate)
+            {
+                if (ReferenceEquals(_activeRefresh, request))
+                {
+                    _activeRefresh = null;
+                    request.Dispose();
+                }
+            }
+        }
+    }
+
+    private static async Task CancelSupersededAsync(CancellationTokenSource previous)
+    {
+        try { await previous.CancelAsync().ConfigureAwait(false); }
+        catch (AggregateException error) { System.Diagnostics.Trace.TraceError($"Stats cancellation callback failed: {error}"); }
+        finally { previous.Dispose(); }
     }
 
     private void Apply(JsonElement root)
@@ -520,6 +559,8 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         StatusText = capturing
             ? (_paused ? "正在采集本机输入 · 提醒已暂停" : "正在采集本机输入")
             : "采集未运行";
+        if (snapshot.TryGetProperty("storageNotice", out var notice) && notice.ValueKind == JsonValueKind.String)
+            StatusText += " · " + notice.GetString();
 
         KeyboardPrimary = DashboardFormat.Count(overview.GetProperty("keyCount").GetInt32());
         KeyboardSecondary = $"次按键 · 按住 {DashboardFormat.Hold(overview.GetProperty("keyDurationMs").GetInt64())}";
@@ -942,16 +983,17 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         return result;
     }
 
-    private async Task<CommandExecutionResult> ExecuteAsync(string commandId, JsonObject args, CancellationToken cancellationToken, bool boundWait = false)
+    private async Task<CommandExecutionResult> ExecuteAsync(string commandId, JsonObject args, CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         var command = _context.ExecuteCommandAsync(commandId, args, deadline.Token);
-        return await (boundWait ? command.WaitAsync(deadline.Token) : command).ConfigureAwait(false);
+        return await command.WaitAsync(deadline.Token).ConfigureAwait(false);
     }
 
-    private static async Task RunOnUiAsync(Action action)
+    private async Task RunOnUiAsync(Action action)
     {
+        if (_routeToken.IsCancellationRequested) return;
         if (Dispatcher.UIThread.CheckAccess())
         {
             action();
@@ -963,7 +1005,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         {
             try
             {
-                action();
+                if (!_routeToken.IsCancellationRequested) action();
                 completion.TrySetResult();
             }
             catch (Exception exception)
@@ -971,7 +1013,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
                 completion.TrySetException(exception);
             }
         }, DispatcherPriority.Send);
-        await completion.Task.ConfigureAwait(false);
+        await completion.Task.WaitAsync(_routeToken).ConfigureAwait(false);
     }
 
     private sealed class ParamCommand : ICommand

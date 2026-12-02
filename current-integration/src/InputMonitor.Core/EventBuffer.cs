@@ -35,7 +35,7 @@ public sealed class EventBuffer : IDisposable
             }
 
             _buffer.Add(record);
-            if (_buffer.Count >= _capacity)
+            if (_buffer.Count == _capacity)
             {
                 FlushLocked();
             }
@@ -51,6 +51,11 @@ public sealed class EventBuffer : IDisposable
                 FlushLocked();
             }
         }
+    }
+
+    internal void Discard()
+    {
+        lock (_gate) _buffer.Clear();
     }
 
     public void Dispose()
@@ -72,22 +77,15 @@ public sealed class EventBuffer : IDisposable
     // cannot be persisted after a later clear has already removed its data.
     private void FlushLocked()
     {
-        var batch = DrainLocked();
-        if (batch.Count > 0)
+        if (_buffer.Count == 0) return;
+        try
         {
-            OnFlush?.Invoke(batch);
+            OnFlush?.Invoke(_buffer.ToArray());
+            _buffer.Clear();
         }
-    }
-
-    private IReadOnlyList<InputEventRecord> DrainLocked()
-    {
-        if (_buffer.Count == 0)
+        catch (Exception ex) when (!_disposed && ex is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException)
         {
-            return [];
+            System.Diagnostics.Trace.TraceError($"InputMonitor could not persist {_buffer.Count} buffered events: {ex}");
         }
-
-        var batch = _buffer.ToArray();
-        _buffer.Clear();
-        return batch;
     }
 }

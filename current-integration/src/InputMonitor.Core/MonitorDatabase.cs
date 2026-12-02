@@ -8,6 +8,32 @@ public sealed class MonitorDatabase : IDisposable
     private readonly object _gate = new();
     private bool _disposed;
 
+    public string? RecoveryNotice { get; private set; }
+
+    internal static MonitorDatabase OpenHistory(string directory)
+    {
+        const string original = "input-monitor.db";
+        const string prefix = "input-monitor.recovered-";
+        var generation = Directory.EnumerateFiles(directory, prefix + "*.db")
+            .Select(path => Path.GetFileNameWithoutExtension(path)[prefix.Length..])
+            .Select(suffix => int.TryParse(suffix, out var value) ? value : 0)
+            .DefaultIfEmpty(0).Max();
+        string Name(int index) => index == 0 ? original : $"{prefix}{index}.db";
+        var path = Path.Combine(directory, Name(generation));
+        MonitorDatabase database;
+        try { database = new MonitorDatabase(path); }
+        catch (SqliteException error) when (error.SqliteErrorCode is 11 or 26)
+        {
+            // Preserve the primary file and every journal together for offline recovery.
+            // Ordinary lock, permission and disk errors must keep using the same store.
+            generation = checked(generation + 1);
+            database = new MonitorDatabase(Path.Combine(directory, Name(generation)));
+        }
+        if (generation > 0)
+            database.RecoveryNotice = $"历史数据库 {Name(generation - 1)} 已保留。当前使用 {Name(generation)}。";
+        return database;
+    }
+
     public MonitorDatabase(string path)
     {
         var directory = Path.GetDirectoryName(path);
@@ -20,12 +46,22 @@ public sealed class MonitorDatabase : IDisposable
         {
             DataSource = path,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
+            Cache = SqliteCacheMode.Private,
+            Pooling = false,
+            DefaultTimeout = 2
         }.ToString());
-        _connection.Open();
-        Execute("PRAGMA journal_mode=WAL;");
-        Execute("PRAGMA synchronous=NORMAL;");
-        Migrate();
+        try
+        {
+            _connection.Open();
+            Execute("PRAGMA journal_mode=WAL;");
+            Execute("PRAGMA synchronous=NORMAL;");
+            Migrate();
+        }
+        catch
+        {
+            _connection.Dispose();
+            throw;
+        }
     }
 
     public void Execute(string sql)
@@ -80,13 +116,16 @@ public sealed class MonitorDatabase : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        _connection.Dispose();
+            _disposed = true;
+            _connection.Dispose();
+        }
     }
 
     private void AddColumnIfMissing(string table, string column, string definition)

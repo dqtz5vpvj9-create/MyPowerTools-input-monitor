@@ -275,15 +275,168 @@ public sealed class AggregationConcurrencyTests
     {
         using var buffer = new EventBuffer(capacity: 1, flushInterval: TimeSpan.FromHours(1));
         buffer.OnFlush = _ => throw new IOException("Synthetic storage failure");
-        Assert.Throws<IOException>(() => buffer.Append(Event(InputEventKind.KeyDown, DateTimeOffset.Now)));
+        buffer.Append(Event(InputEventKind.KeyDown, DateTimeOffset.Now));
 
         var persisted = 0;
         buffer.OnFlush = batch => persisted += batch.Count;
         await Task.Run(() => buffer.Append(Event(InputEventKind.KeyDown, DateTimeOffset.Now)))
             .WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(1, persisted);
-        // The failed first batch is still lost, as before this fix. This test proves
-        // lock release after failure, not durable delivery or retry semantics.
+        await Task.Run(buffer.Flush).WaitAsync(TimeSpan.FromSeconds(5));
+        buffer.Flush();
+        Assert.Equal(2, persisted);
+    }
+
+    [Fact]
+    public void Mixed_batch_rolls_back_and_recovers_exactly_once_after_a_track_write_fails()
+    {
+        using var fixture = new HostFixture(false);
+        var host = fixture.Host;
+        var db = Field<MonitorDatabase>(host, "_database");
+        var buffer = Field<EventBuffer>(host, "_buffer");
+        var now = DateTimeOffset.Now;
+        var day = EventRepository.DayString(now);
+        db.Execute("CREATE TRIGGER offline BEFORE INSERT ON track_points BEGIN SELECT RAISE(ABORT, 'offline'); END;");
+        buffer.Append(Event(InputEventKind.KeyDown, now));
+        buffer.Append(Event(InputEventKind.MouseMoveSample, now) with { X = 3, Y = 5 });
+        buffer.Flush();
+        Assert.Empty(host.Repository.KeyHeat(day));
+        db.Execute("DROP TRIGGER offline;");
+        buffer.Flush();
+        buffer.Flush();
+        Assert.Equal(1, Assert.Single(host.Repository.KeyHeat(day)).Count);
+        Assert.Single(host.Repository.TrackPoints(day));
+    }
+
+    [Fact]
+    public void Failed_daily_merge_preserves_the_delta_for_the_next_drain()
+    {
+        using var fixture = new HostFixture();
+        var host = fixture.Host;
+        var db = Field<MonitorDatabase>(host, "_database");
+        var now = DateTimeOffset.Now;
+        host.Start();
+        fixture.Capture.Push(Event(InputEventKind.KeyDown, now));
+        Assert.True(SpinWait.SpinUntil(() => host.Snapshot().Metrics.KeyCount == 1, TimeSpan.FromSeconds(3)));
+        db.Execute("CREATE TRIGGER offline BEFORE INSERT ON daily_stats BEGIN SELECT RAISE(ABORT, 'offline'); END;");
+        Assert.Throws<SqliteException>(() => host.Stop());
+        db.Execute("DROP TRIGGER offline;");
+        host.Start();
+        host.Stop();
+        Assert.Equal(1, host.Repository.DaySummaryFor(EventRepository.DayString(now)).KeyCount);
+    }
+
+    [Fact]
+    public void Startup_and_shutdown_exceptions_leave_a_restartable_host()
+    {
+        using var fixture = new HostFixture();
+        fixture.Capture.OnStart = () => throw new InvalidOperationException("startup failed");
+        Assert.Throws<InvalidOperationException>(fixture.Host.Start);
+        Assert.False(fixture.Host.CaptureRunning);
+        fixture.Capture.OnStart = null;
+        fixture.Host.Start();
+        fixture.Capture.OnStop = () => throw new InvalidOperationException("shutdown failed");
+        Assert.Throws<InvalidOperationException>(fixture.Host.Stop);
+        fixture.Capture.OnStop = null;
+        fixture.Host.Start();
+        fixture.Capture.Push(Event(InputEventKind.KeyDown, DateTimeOffset.Now));
+        fixture.Host.Stop();
+        Assert.Equal(1, fixture.Host.Snapshot().Metrics.KeyCount);
+    }
+
+    [Fact]
+    public void Corrupt_history_is_preserved_and_reopening_uses_the_same_recovered_database()
+    {
+        var root = Directory.CreateTempSubdirectory("input-monitor-recovery-");
+        try
+        {
+            var original = Path.Combine(root.FullName, "input-monitor.db");
+            File.WriteAllText(original, new string('x', 512));
+            var now = DateTimeOffset.Now;
+            using (var host = new InputMonitorHost(root.FullName))
+            {
+                Assert.NotNull(host.Snapshot().StorageNotice);
+                host.Repository.InsertEvents([Event(InputEventKind.KeyDown, now)]);
+            }
+            using var reopened = new InputMonitorHost(root.FullName);
+            Assert.Equal(1, Assert.Single(reopened.Repository.KeyHeat(EventRepository.DayString(now))).Count);
+            Assert.Equal(new string('x', 512), File.ReadAllText(original));
+            Assert.Single(root.GetFiles("input-monitor.recovered-*.db"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void Null_category_overrides_in_saved_settings_allow_startup()
+    {
+        var root = Directory.CreateTempSubdirectory("input-monitor-settings-");
+        try
+        {
+            File.WriteAllText(Path.Combine(root.FullName, "settings.json"), """{"categoryOverrides":null}""");
+            using var host = new InputMonitorHost(root.FullName);
+            Assert.Empty(host.Categories.Overrides);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void Overlay_startup_failure_releases_the_fatigue_rest_state()
+    {
+        var root = Directory.CreateTempSubdirectory("input-monitor-rest-");
+        try
+        {
+            using var host = new InputMonitorHost(root.FullName, overlay: new UnavailableOverlay());
+            host.Fatigue.ManualRest();
+            Assert.False(host.Fatigue.Snapshot().IsResting);
+        }
+        finally { root.Delete(true); }
+    }
+
+    private sealed class UnavailableOverlay : IRestOverlay
+    {
+        public bool IsShowing => false;
+        public void Show(int seconds, Action skip, Action done) => throw new InvalidOperationException("No desktop");
+        public void Dismiss() { }
+    }
+
+    [Fact]
+    public void Capture_pause_commits_every_event_accepted_before_it_returns()
+    {
+        using var fixture = new HostFixture();
+        var now = DateTimeOffset.Now;
+        fixture.Host.Start();
+        for (var i = 0; i < 1200; ++i) fixture.Capture.Push(Event(InputEventKind.KeyDown, now));
+        fixture.Host.SetCaptureRunning(false);
+        Assert.Equal(1200, fixture.Host.Repository.DaySummaryFor(EventRepository.DayString(now)).KeyCount);
+        fixture.Host.SetCaptureRunning(true);
+        fixture.Capture.Push(Event(InputEventKind.KeyDown, now));
+        fixture.Host.Stop();
+        Assert.Equal(1201, fixture.Host.Repository.DaySummaryFor(EventRepository.DayString(now)).KeyCount);
+    }
+
+    [Fact]
+    public void External_sqlite_writer_lock_releases_the_buffer_and_stats_can_be_read()
+    {
+        var root = Directory.CreateTempSubdirectory("input-monitor-lock-");
+        try
+        {
+            using var host = new InputMonitorHost(root.FullName);
+            using var other = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(root.FullName, "input-monitor.db"), Pooling = false
+            }.ToString());
+            other.Open();
+            var now = DateTimeOffset.Now;
+            var buffer = Field<EventBuffer>(host, "_buffer");
+            using (var blocker = other.BeginTransaction(deferred: false))
+            {
+                buffer.Append(Event(InputEventKind.KeyDown, now));
+                buffer.Flush();
+                Assert.Empty(host.Repository.KeyHeat(EventRepository.DayString(now)));
+            }
+            buffer.Flush();
+            Assert.Equal(1, Assert.Single(host.Repository.KeyHeat(EventRepository.DayString(now))).Count);
+        }
+        finally { root.Delete(true); }
     }
 
     internal static InputEventRecord Event(InputEventKind kind, DateTimeOffset stamp) =>
@@ -321,7 +474,8 @@ public sealed class AggregationConcurrencyTests
         public event Action<InputEventRecord>? EventReceived;
         public bool IsRunning { get; private set; }
         public Action? OnStop { get; set; }
-        public void Start() => IsRunning = true;
+        public Action? OnStart { get; set; }
+        public void Start() { OnStart?.Invoke(); IsRunning = true; }
         public void Stop()
         {
             IsRunning = false;

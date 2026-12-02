@@ -25,9 +25,26 @@ internal sealed class WindowsInputCapture : IInputCapture
     private const int IdleCursorPollMs = 250;
     private const int IdleCursorThresholdTicks = 15;
 
+    private readonly Func<int, nint, nint, nint> _install;
+    private readonly Action<nint> _uninstall;
     private readonly EventSampler _sampler = new();
+
+    internal WindowsInputCapture() : this(
+        (kind, callback, module) => SetWindowsHookEx(kind, callback, module, 0),
+        handle => UnhookWindowsHookEx(handle))
+    {
+    }
+
+    internal WindowsInputCapture(Func<int, nint, nint, nint> install, Action<nint> uninstall)
+    {
+        _install = install;
+        _uninstall = uninstall;
+    }
     private readonly HashSet<int> _keysDown = [];
     private readonly object _gate = new();
+    private const uint ReattachMessage = 0x8001;
+    private readonly object _lifecycle = new();
+    private readonly object _cursorGate = new();
     private readonly ManualResetEventSlim _loopReady = new(false);
     private Thread? _thread;
     private uint _threadId;
@@ -45,8 +62,9 @@ internal sealed class WindowsInputCapture : IInputCapture
     private bool _running;
 
     public event Action<InputEventRecord>? EventReceived;
-    public bool IsRunning => Volatile.Read(ref _running);
-    public bool HookInstallFailed { get; private set; }
+    public bool IsRunning => Volatile.Read(ref _running) && !HookInstallFailed;
+    private volatile bool _hookInstallFailed;
+    public bool HookInstallFailed => _hookInstallFailed;
 
     public void Start()
     {
@@ -55,143 +73,158 @@ internal sealed class WindowsInputCapture : IInputCapture
             return;
         }
 
-        lock (_gate)
+        lock (_lifecycle)
         {
-            if (_running)
+            if (_thread is { IsAlive: true })
             {
+                if (HookInstallFailed) RequestReattach();
                 return;
             }
 
-            _running = true;
-            _threadId = 0;
             _loopReady.Reset();
-            _thread = new Thread(MessageLoop)
-            {
-                IsBackground = true,
-                Name = "InputMonitor.Hooks"
-            };
+            _running = true;
+            _thread = new Thread(MessageLoop) { IsBackground = true, Name = "InputMonitor.Hooks" };
             _thread.Start();
+            _loopReady.Wait();
         }
     }
 
     public void Stop()
     {
-        Thread? thread;
-        lock (_gate)
+        lock (_lifecycle)
         {
-            if (!_running)
+            Volatile.Write(ref _running, false);
+            lock (_gate)
             {
-                return;
+                if (_threadId != 0) PostThreadMessage(_threadId, WmQuit, 0, 0);
             }
-
-            _running = false;
-            thread = _thread;
+            _thread?.Join();
             _thread = null;
         }
-
-        if (thread is null)
-        {
-            return;
-        }
-
-        _loopReady.Wait(TimeSpan.FromSeconds(1));
-        uint threadId;
-        lock (_gate)
-        {
-            threadId = _threadId;
-        }
-
-        if (threadId != 0)
-        {
-            PostThreadMessage(threadId, WmQuit, 0, 0);
-        }
-
-        thread.Join(TimeSpan.FromSeconds(2));
     }
 
-    public void UpdateTrackSampleDistance(double pixels) => _sampler.MinDistance = pixels;
+    public void UpdateTrackSampleDistance(double pixels)
+    {
+        lock (_cursorGate) _sampler.MinDistance = pixels;
+    }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        _loopReady.Dispose();
+    }
+
+    internal void RequestReattach()
+    {
+        lock (_gate)
+        {
+            if (_threadId != 0 && Volatile.Read(ref _running))
+                PostThreadMessage(_threadId, ReattachMessage, 0, 0);
+        }
+    }
 
     private void MessageLoop()
     {
-        // Force creation of this thread's Win32 message queue before exposing _threadId
-        // so PostThreadMessage(WM_QUIT) from Stop() can never race ahead of queue init.
-        PeekMessage(out _, 0, 0, 0, 0);
-        lock (_gate)
+        nint desktopHook = 0, powerRegistration = 0;
+        WinEventProc desktopChanged = (_, _, _, _, _, _, _) => RequestReattach();
+        PowerCallback powerChanged = (_, type, _) =>
         {
-            _threadId = GetCurrentThreadId();
-            _loopReady.Set();
-            if (!_running)
-            {
-                _threadId = 0;
-                return;
-            }
-        }
-
-        _keyboardCallback = KeyboardHook;
-        _mouseCallback = MouseHook;
-        _keyboardProc = Marshal.GetFunctionPointerForDelegate(_keyboardCallback);
-        _mouseProc = Marshal.GetFunctionPointerForDelegate(_mouseCallback);
-        var module = HookModuleHandle(_keyboardProc);
-        _keyboardHook = SetWindowsHookEx(WhKeyboardLl, _keyboardProc, module, 0);
-        if (_keyboardHook == 0)
-        {
-            var error = Marshal.GetLastWin32Error();
-            Trace.WriteLine($"InputMonitor: SetWindowsHookEx failed for keyboard hook (WH_KEYBOARD_LL). Win32 error: {error}");
-            HookInstallFailed = true;
-        }
-
-        _mouseHook = SetWindowsHookEx(WhMouseLl, _mouseProc, module, 0);
-        if (_mouseHook == 0)
-        {
-            var error = Marshal.GetLastWin32Error();
-            Trace.WriteLine($"InputMonitor: SetWindowsHookEx failed for mouse hook (WH_MOUSE_LL). Win32 error: {error}");
-            HookInstallFailed = true;
-        }
-
-        _lastCursorX = int.MinValue;
-        _lastCursorY = int.MinValue;
-        _idleCursorTicks = 0;
-        _cursorPollingSlow = false;
-        var poller = new Timer(
-            _ => PollCursor(),
-            null,
-            TimeSpan.FromMilliseconds(ActiveCursorPollMs),
-            TimeSpan.FromMilliseconds(ActiveCursorPollMs));
-        _cursorPoller = poller;
+            if (type == 18) RequestReattach(); // PBT_APMRESUMEAUTOMATIC
+            return 0;
+        };
         try
         {
-            while (Volatile.Read(ref _running) && GetMessage(out var message, 0, 0, 0) > 0)
+            PeekMessage(out _, 0, 0, 0, 0);
+            lock (_gate) _threadId = GetCurrentThreadId();
+            _keyboardCallback = KeyboardHook;
+            _mouseCallback = MouseHook;
+            _keyboardProc = Marshal.GetFunctionPointerForDelegate(_keyboardCallback);
+            _mouseProc = Marshal.GetFunctionPointerForDelegate(_mouseCallback);
+            desktopHook = SetWinEventHook(0x20, 0x20, 0, desktopChanged, 0, 0, 0);
+            var parameters = new PowerSubscription { Callback = Marshal.GetFunctionPointerForDelegate(powerChanged) };
+            var powerStatus = PowerRegisterSuspendResumeNotification(2, ref parameters, out powerRegistration);
+            if (desktopHook == 0 || powerStatus != 0)
+                Trace.TraceWarning($"InputMonitor lifecycle notifications: desktop={desktopHook}, power status={powerStatus}");
+            InstallHooks();
+            _cursorPoller = new Timer(_ =>
             {
+                lock (_cursorGate) PollCursor();
+            }, null, ActiveCursorPollMs, ActiveCursorPollMs);
+            _loopReady.Set();
+            while (Volatile.Read(ref _running))
+            {
+                var result = GetMessage(out var message, 0, 0, 0);
+                if (result == -1) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                if (result == 0) break;
+                if (message.Message == ReattachMessage)
+                {
+                    InstallHooks();
+                    continue;
+                }
                 TranslateMessage(ref message);
                 DispatchMessage(ref message);
             }
         }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"InputMonitor hook loop stopped: {ex}");
+        }
         finally
         {
+            Volatile.Write(ref _running, false);
+            lock (_gate) _threadId = 0;
+            _cursorPoller?.DisposeAsync().AsTask().GetAwaiter().GetResult();
             _cursorPoller = null;
-            poller.Dispose();
-            if (_keyboardHook != 0)
-            {
-                UnhookWindowsHookEx(_keyboardHook);
-            }
-
-            if (_mouseHook != 0)
-            {
-                UnhookWindowsHookEx(_mouseHook);
-            }
-
-            _keyboardHook = 0;
-            _mouseHook = 0;
+            RemoveHooks();
+            if (desktopHook != 0) UnhookWinEvent(desktopHook);
+            if (powerRegistration != 0) PowerUnregisterSuspendResumeNotification(powerRegistration);
+            GC.KeepAlive(desktopChanged);
+            GC.KeepAlive(powerChanged);
             _keyboardCallback = null;
             _mouseCallback = null;
-            lock (_gate)
-            {
-                _threadId = 0;
-            }
+            _loopReady.Set();
         }
     }
+
+    private void InstallHooks()
+    {
+        RemoveHooks();
+        _keysDown.Clear();
+        lock (_cursorGate)
+        {
+            _sampler.Reset();
+            _lastCursorX = _lastCursorY = int.MinValue;
+            _idleCursorTicks = 0;
+            _cursorPollingSlow = false;
+            _cursorPoller?.Change(ActiveCursorPollMs, ActiveCursorPollMs);
+        }
+        var module = HookModuleHandle(_keyboardProc);
+        _keyboardHook = _install(WhKeyboardLl, _keyboardProc, module);
+        _mouseHook = _install(WhMouseLl, _mouseProc, module);
+        _hookInstallFailed = _keyboardHook == 0 || _mouseHook == 0;
+        if (_hookInstallFailed) Trace.TraceError($"InputMonitor hook installation incomplete: keyboard={_keyboardHook}, mouse={_mouseHook}");
+    }
+
+    private void RemoveHooks()
+    {
+        if (_keyboardHook != 0) _uninstall(_keyboardHook);
+        if (_mouseHook != 0) _uninstall(_mouseHook);
+        _keyboardHook = _mouseHook = 0;
+    }
+
+    private delegate void WinEventProc(nint hook, uint type, nint hwnd, int objectId, int childId, uint thread, uint time);
+    private delegate uint PowerCallback(nint context, uint type, nint setting);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PowerSubscription { public nint Callback; public nint Context; }
+
+    [DllImport("user32.dll")]
+    private static extern nint SetWinEventHook(uint first, uint last, nint module, WinEventProc callback, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(nint hook);
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerRegisterSuspendResumeNotification(uint flags, ref PowerSubscription recipient, out nint registration);
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerUnregisterSuspendResumeNotification(nint registration);
 
     private nint KeyboardHook(int code, nint wParam, nint lParam)
     {
@@ -345,7 +378,11 @@ internal sealed class WindowsInputCapture : IInputCapture
     private static InputEventRecord Click(InputEventKind kind, MsLlHookStruct info) =>
         new(kind, NowNs(), DateTimeOffset.Now, info.Point.X, info.Point.Y, null, null, 0, 0, false, 0);
 
-    private void Publish(InputEventRecord record) => EventReceived?.Invoke(record);
+    private void Publish(InputEventRecord record)
+    {
+        try { EventReceived?.Invoke(record); }
+        catch (Exception ex) { Trace.TraceError($"InputMonitor capture subscriber failed: {ex}"); }
+    }
 
     private static string? TranslateKey(int vk, int scan)
     {
@@ -406,6 +443,7 @@ internal sealed class WindowsInputCapture : IInputCapture
         public nint LParam;
         public uint Time;
         public Point Point;
+        public uint Private;
     }
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -417,7 +455,7 @@ internal sealed class WindowsInputCapture : IInputCapture
     [DllImport("user32.dll")]
     private static extern nint CallNextHookEx(nint hhk, int nCode, nint wParam, nint lParam);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern int GetMessage(out Msg lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
     [DllImport("user32.dll")]

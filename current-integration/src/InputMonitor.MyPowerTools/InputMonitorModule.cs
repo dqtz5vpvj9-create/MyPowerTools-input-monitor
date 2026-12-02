@@ -3,7 +3,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Threading.Channels;
 using InputMonitor.Core;
 using MyPowerTools.Abstractions;
 using MyPowerTools.Protocol;
@@ -18,8 +17,11 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
         PropertyNameCaseInsensitive = true
     };
 
-    private readonly Channel<MptModuleEvent> _events = Channel.CreateUnbounded<MptModuleEvent>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly object _eventGate = new();
+    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private MptModuleEvent? _latest;
+    private bool _streamClosed;
+    private long _streamGeneration;
     private InputMonitorHost? _host;
     private long _eventSequence;
 
@@ -42,6 +44,13 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
         _host?.Dispose();
         _host = new InputMonitorHost(context.DataDirectory, capture, tracker, overlay, categories);
         _host.Start();
+        lock (_eventGate)
+        {
+            _streamGeneration++;
+            _streamClosed = false;
+            _changed.TrySetResult();
+            _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
         return ValueTask.FromResult(new InitializeResult(true, context.ProtocolVersion, ["status", "commands", "settings", "logs"]));
     }
 
@@ -108,34 +117,13 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
 
             if (string.Equals(request.CommandId, "input-monitor.stats", StringComparison.OrdinalIgnoreCase))
             {
-                var day = ReadString(request.Args, "day");
-                var grain = ReadString(request.Args, "grain") ?? "day";
-                var dimension = ReadString(request.Args, "dimension") ?? "keyboard";
-                var category = ReadString(request.Args, "category");
-                var screens = WindowsDisplays.Enumerate();
-                var chosen = screens.FirstOrDefault(screen => screen.IsPrimary);
-                if (chosen.Width <= 0)
-                {
-                    chosen = screens[0];
-                }
-
-                return Ok(request, JsonSerializer.Serialize(host.BuildStatsPayload(new StatsQuery
-                {
-                    Day = day,
-                    Grain = grain,
-                    Dimension = dimension,
-                    Category = category,
-                    ScreenWidth = chosen.Width,
-                    ScreenHeight = chosen.Height,
-                    ScreenOriginX = chosen.OriginX,
-                    ScreenOriginY = chosen.OriginY,
-                    Screens = screens
-                }), JsonOptions));
+                return new ValueTask<CommandExecutionResult>(Task.Run(() => ReadStats(host, request, cancellationToken), cancellationToken));
             }
 
             if (string.Equals(request.CommandId, "input-monitor.rest", StringComparison.OrdinalIgnoreCase))
             {
                 host.Fatigue.ManualRest();
+                PublishChange(request.CommandId);
                 return Ok(request, JsonSerializer.Serialize(host.Snapshot(), JsonOptions));
             }
 
@@ -143,6 +131,7 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
             {
                 var paused = ReadBool(request.Args, "paused") ?? !host.Fatigue.Snapshot().IsPaused;
                 host.Fatigue.SetPaused(paused);
+                PublishChange(request.CommandId);
                 var snapshot = host.Snapshot();
                 return Ok(request, JsonSerializer.Serialize(new { paused = snapshot.Fatigue.IsPaused, snapshot }, JsonOptions));
             }
@@ -150,6 +139,7 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
             if (string.Equals(request.CommandId, "input-monitor.skip", StringComparison.OrdinalIgnoreCase))
             {
                 host.SkipRest();
+                PublishChange(request.CommandId);
                 return Ok(request, JsonSerializer.Serialize(host.Snapshot(), JsonOptions));
             }
 
@@ -163,7 +153,7 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
                 }
 
                 host.Categories.SetOverride(bundleId, category);
-                Interlocked.Increment(ref _eventSequence);
+                PublishChange(request.CommandId);
                 return Ok(request, JsonSerializer.Serialize(new { bundleId, category = AppCategories.ToStorage(category) }, JsonOptions));
             }
 
@@ -176,14 +166,14 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
                 }
 
                 host.SetCaptureRunning(running.Value);
-                Interlocked.Increment(ref _eventSequence);
+                PublishChange(request.CommandId);
                 return Ok(request, JsonSerializer.Serialize(new { running = host.CaptureRunning, snapshot = host.Snapshot() }, JsonOptions));
             }
 
             if (string.Equals(request.CommandId, "input-monitor.data.clear", StringComparison.OrdinalIgnoreCase))
             {
                 host.ClearCollectedData();
-                Interlocked.Increment(ref _eventSequence);
+                PublishChange(request.CommandId);
                 return Ok(request, JsonSerializer.Serialize(new { cleared = true, snapshot = host.Snapshot() }, JsonOptions));
             }
 
@@ -195,16 +185,75 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
         }
     }
 
+    private static CommandExecutionResult ReadStats(InputMonitorHost host, CommandRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var day = ReadString(request.Args, "day");
+            var grain = ReadString(request.Args, "grain") ?? "day";
+            var dimension = ReadString(request.Args, "dimension") ?? "keyboard";
+            var category = ReadString(request.Args, "category");
+            var screens = WindowsDisplays.Enumerate();
+            var chosen = screens.FirstOrDefault(screen => screen.IsPrimary);
+            if (chosen.Width <= 0)
+            {
+                chosen = screens[0];
+            }
+
+            return new CommandExecutionResult(request.InvocationId, request.CommandId, "succeeded", true, JsonSerializer.Serialize(host.BuildStatsPayload(new StatsQuery
+            {
+                Day = day,
+                Grain = grain,
+                Dimension = dimension,
+                Category = category,
+                ScreenWidth = chosen.Width,
+                ScreenHeight = chosen.Height,
+                ScreenOriginX = chosen.OriginX,
+                ScreenOriginY = chosen.OriginY,
+                Screens = screens
+            }, cancellationToken), JsonOptions));
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return Failed(request, MptErrorCodes.RuntimeUnavailable, error.Message);
+        }
+    }
+
     public async IAsyncEnumerable<MptModuleEvent> SubscribeEventsAsync(
         EventCursor cursor,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        await foreach (var moduleEvent in _events.Reader.ReadAllAsync(cancellationToken))
+        var seen = cursor.LastEventSeq;
+        long generation;
+        lock (_eventGate) generation = _streamGeneration;
+        while (true)
         {
-            if (moduleEvent.Seq > cursor.LastEventSeq)
+            cancellationToken.ThrowIfCancellationRequested();
+            MptModuleEvent? latest;
+            Task changed;
+            lock (_eventGate)
             {
-                yield return moduleEvent;
+                if (_streamClosed || generation != _streamGeneration) yield break;
+                latest = _latest;
+                changed = _changed.Task;
             }
+            if (latest is not null && latest.Seq > seen)
+            {
+                seen = latest.Seq;
+                yield return latest;
+            }
+            else await changed.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private void PublishChange(string reason)
+    {
+        lock (_eventGate)
+        {
+            _latest = new MptModuleEvent(Id, (ulong)Interlocked.Increment(ref _eventSequence),
+                "stats.changed", DateTimeOffset.UtcNow, new JsonObject { ["reason"] = reason });
+            _changed.TrySetResult();
+            _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
     }
 
@@ -258,6 +307,7 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
         var host = RequireHost();
         var next = FromJson(SettingsJson.Merge(ToJson(host.Settings), snapshot.Values));
         host.ApplySettings(next);
+        PublishChange("settings");
         return GetSettingsAsync(cancellationToken);
     }
 
@@ -273,9 +323,13 @@ public sealed class InputMonitorModule : IMptModule, IMptModuleLifecycle
 
     public ValueTask DisposeAsync(CancellationToken cancellationToken)
     {
+        lock (_eventGate)
+        {
+            _streamClosed = true;
+            _changed.TrySetResult();
+        }
         _host?.Dispose();
         _host = null;
-        _events.Writer.TryComplete();
         return ValueTask.CompletedTask;
     }
 

@@ -68,7 +68,7 @@ internal sealed class WindowsRestOverlay : IRestOverlay
     // look wrong on a high-DPI display.
     private static readonly nint DpiAwarenessContextPerMonitorV2 = -4;
 
-    private static WindowsRestOverlay? _active;
+    [ThreadStatic] private static WindowsRestOverlay? _active;
     private static bool _classRegistered;
 
     private readonly object _windowsGate = new();
@@ -83,7 +83,8 @@ internal sealed class WindowsRestOverlay : IRestOverlay
     private HookProc? _keyboardCallback;
     private int _remaining;
     private int _closed;
-    private bool _showing;
+    private volatile bool _showing;
+    private bool _dismissRequested;
     private bool _threadDpiAware;
 
     public bool IsShowing => _showing;
@@ -122,23 +123,32 @@ internal sealed class WindowsRestOverlay : IRestOverlay
 
     public void Show(int totalSeconds, Action skip, Action finished)
     {
-        if (!OperatingSystem.IsWindows() || _showing)
+        lock (_windowsGate)
         {
-            return;
-        }
+            if (!OperatingSystem.IsWindows() || _showing)
+            {
+                return;
+            }
 
-        _skip = skip;
-        _finished = finished;
-        _remaining = Math.Max(10, totalSeconds);
-        _closed = 0;
-        _showing = true;
-        _thread = new Thread(MessageLoop)
-        {
-            IsBackground = true,
-            Name = "InputMonitor.RestOverlay"
-        };
-        _thread.SetApartmentState(ApartmentState.STA);
-        _thread.Start();
+            _dismissRequested = false;
+            _skip = skip;
+            _finished = finished;
+            _remaining = Math.Max(10, totalSeconds);
+            _closed = 0;
+            _showing = true;
+            _thread = new Thread(MessageLoop)
+            {
+                IsBackground = true,
+                Name = "InputMonitor.RestOverlay"
+            };
+            _thread.SetApartmentState(ApartmentState.STA);
+            try { _thread.Start(); }
+            catch
+            {
+                _showing = false;
+                throw;
+            }
+        }
     }
 
     public void Dismiss()
@@ -146,6 +156,7 @@ internal sealed class WindowsRestOverlay : IRestOverlay
         nint[] windows;
         lock (_windowsGate)
         {
+            _dismissRequested = true;
             windows = _windows.ToArray();
         }
 
@@ -171,6 +182,10 @@ internal sealed class WindowsRestOverlay : IRestOverlay
                 return;
             }
 
+            lock (_windowsGate)
+            {
+                if (_dismissRequested) return;
+            }
             InstallEscapeHook();
             _timer = new Timer(OnTick, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
             while (GetMessage(out var message, 0, 0, 0) > 0)
@@ -179,9 +194,13 @@ internal sealed class WindowsRestOverlay : IRestOverlay
                 DispatchMessage(ref message);
             }
         }
+        catch (Exception error)
+        {
+            TraceSkipFailure(error);
+        }
         finally
         {
-            _timer?.Dispose();
+            _timer?.DisposeAsync().AsTask().GetAwaiter().GetResult();
             _timer = null;
             if (_keyboardHook != 0)
             {
@@ -209,6 +228,7 @@ internal sealed class WindowsRestOverlay : IRestOverlay
                 }
             }
 
+            RequestSkip();
             _showing = false;
             if (ReferenceEquals(_active, this))
             {

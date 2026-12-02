@@ -39,7 +39,31 @@ public sealed class EventRepository
         return (start.ToUnixTimeSeconds(), end.ToUnixTimeSeconds());
     }
 
-    public void InsertEvents(IReadOnlyList<InputEventRecord> records)
+    public void InsertEvents(IReadOnlyList<InputEventRecord> records) =>
+        WriteBatch(records, InsertEvents);
+
+    public void InsertTrackPoints(IReadOnlyList<InputEventRecord> records) =>
+        WriteBatch(records, InsertTrackPoints);
+
+    internal void InsertBatch(IReadOnlyList<InputEventRecord> records) =>
+        WriteBatch(records, static (connection, transaction, batch) =>
+        {
+            InsertEvents(connection, transaction, batch);
+            InsertTrackPoints(connection, transaction, batch);
+        });
+
+    private void WriteBatch(IReadOnlyList<InputEventRecord> records,
+        Action<SqliteConnection, SqliteTransaction, IReadOnlyList<InputEventRecord>> write)
+    {
+        _db.Run(connection =>
+        {
+            using var transaction = connection.BeginTransaction();
+            write(connection, transaction, records);
+            transaction.Commit();
+        });
+    }
+
+    private static void InsertEvents(SqliteConnection connection, SqliteTransaction transaction, IReadOnlyList<InputEventRecord> records)
     {
         var events = records.Where(record => record.Kind != InputEventKind.MouseMoveSample).ToArray();
         if (events.Length == 0)
@@ -47,45 +71,39 @@ public sealed class EventRepository
             return;
         }
 
-        _db.Run(connection =>
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO events (kind, ts, x, y, key_code, key_bucket, characters, modifiers, scroll_delta, is_auto_repeat)
+            VALUES ($kind, $ts, $x, $y, $key, $bucket, $chars, $mods, $scroll, $repeat);
+            """;
+        var kind = command.Parameters.Add("$kind", SqliteType.Text);
+        var ts = command.Parameters.Add("$ts", SqliteType.Real);
+        var x = command.Parameters.Add("$x", SqliteType.Real);
+        var y = command.Parameters.Add("$y", SqliteType.Real);
+        var key = command.Parameters.Add("$key", SqliteType.Integer);
+        var bucket = command.Parameters.Add("$bucket", SqliteType.Text);
+        var chars = command.Parameters.Add("$chars", SqliteType.Text);
+        var mods = command.Parameters.Add("$mods", SqliteType.Integer);
+        var scroll = command.Parameters.Add("$scroll", SqliteType.Integer);
+        var repeat = command.Parameters.Add("$repeat", SqliteType.Integer);
+        foreach (var record in events)
         {
-            using var transaction = connection.BeginTransaction();
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = """
-                INSERT INTO events (kind, ts, x, y, key_code, key_bucket, characters, modifiers, scroll_delta, is_auto_repeat)
-                VALUES ($kind, $ts, $x, $y, $key, $bucket, $chars, $mods, $scroll, $repeat);
-                """;
-            var kind = command.Parameters.Add("$kind", SqliteType.Text);
-            var ts = command.Parameters.Add("$ts", SqliteType.Real);
-            var x = command.Parameters.Add("$x", SqliteType.Real);
-            var y = command.Parameters.Add("$y", SqliteType.Real);
-            var key = command.Parameters.Add("$key", SqliteType.Integer);
-            var bucket = command.Parameters.Add("$bucket", SqliteType.Text);
-            var chars = command.Parameters.Add("$chars", SqliteType.Text);
-            var mods = command.Parameters.Add("$mods", SqliteType.Integer);
-            var scroll = command.Parameters.Add("$scroll", SqliteType.Integer);
-            var repeat = command.Parameters.Add("$repeat", SqliteType.Integer);
-            foreach (var record in events)
-            {
-                kind.Value = InputEventKinds.ToStorage(record.Kind);
-                ts.Value = ToUnix(record.WallTime);
-                x.Value = (object?)record.X ?? DBNull.Value;
-                y.Value = (object?)record.Y ?? DBNull.Value;
-                key.Value = record.KeyBucket is null ? (object?)record.KeyCode ?? DBNull.Value : DBNull.Value;
-                bucket.Value = (object?)record.KeyBucket ?? DBNull.Value;
-                chars.Value = (object?)record.Characters ?? DBNull.Value;
-                mods.Value = (long)record.Modifiers;
-                scroll.Value = record.ScrollDelta;
-                repeat.Value = record.IsAutoRepeat ? 1 : 0;
-                command.ExecuteNonQuery();
-            }
-
-            transaction.Commit();
-        });
+            kind.Value = InputEventKinds.ToStorage(record.Kind);
+            ts.Value = ToUnix(record.WallTime);
+            x.Value = (object?)record.X ?? DBNull.Value;
+            y.Value = (object?)record.Y ?? DBNull.Value;
+            key.Value = record.KeyBucket is null ? (object?)record.KeyCode ?? DBNull.Value : DBNull.Value;
+            bucket.Value = (object?)record.KeyBucket ?? DBNull.Value;
+            chars.Value = (object?)record.Characters ?? DBNull.Value;
+            mods.Value = (long)record.Modifiers;
+            scroll.Value = record.ScrollDelta;
+            repeat.Value = record.IsAutoRepeat ? 1 : 0;
+            command.ExecuteNonQuery();
+        }
     }
 
-    public void InsertTrackPoints(IReadOnlyList<InputEventRecord> records)
+    private static void InsertTrackPoints(SqliteConnection connection, SqliteTransaction transaction, IReadOnlyList<InputEventRecord> records)
     {
         var points = records.Where(record => record.Kind == InputEventKind.MouseMoveSample).ToArray();
         if (points.Length == 0)
@@ -93,27 +111,21 @@ public sealed class EventRepository
             return;
         }
 
-        _db.Run(connection =>
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT INTO track_points (ts, x, y, move_delta) VALUES ($ts, $x, $y, $delta);";
+        var ts = command.Parameters.Add("$ts", SqliteType.Real);
+        var x = command.Parameters.Add("$x", SqliteType.Real);
+        var y = command.Parameters.Add("$y", SqliteType.Real);
+        var delta = command.Parameters.Add("$delta", SqliteType.Real);
+        foreach (var record in points)
         {
-            using var transaction = connection.BeginTransaction();
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = "INSERT INTO track_points (ts, x, y, move_delta) VALUES ($ts, $x, $y, $delta);";
-            var ts = command.Parameters.Add("$ts", SqliteType.Real);
-            var x = command.Parameters.Add("$x", SqliteType.Real);
-            var y = command.Parameters.Add("$y", SqliteType.Real);
-            var delta = command.Parameters.Add("$delta", SqliteType.Real);
-            foreach (var record in points)
-            {
-                ts.Value = ToUnix(record.WallTime);
-                x.Value = record.X ?? 0;
-                y.Value = record.Y ?? 0;
-                delta.Value = record.MoveDelta;
-                command.ExecuteNonQuery();
-            }
-
-            transaction.Commit();
-        });
+            ts.Value = ToUnix(record.WallTime);
+            x.Value = record.X ?? 0;
+            y.Value = record.Y ?? 0;
+            delta.Value = record.MoveDelta;
+            command.ExecuteNonQuery();
+        }
     }
 
     public void InsertAppSession(FrontAppSession session)

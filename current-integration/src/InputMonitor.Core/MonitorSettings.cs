@@ -32,6 +32,7 @@ public sealed class MonitorSettings
 
     public void Clamp()
     {
+        CategoryOverrides ??= new(StringComparer.OrdinalIgnoreCase);
         RemindIntervalMinutes = Math.Clamp(RemindIntervalMinutes, 5, 120);
         RestDurationSeconds = Math.Clamp(RestDurationSeconds, 10, 7200);
         SoundVolume = Math.Clamp(SoundVolume, 0, 1);

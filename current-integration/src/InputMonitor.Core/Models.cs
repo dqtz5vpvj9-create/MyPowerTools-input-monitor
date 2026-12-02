@@ -162,4 +162,5 @@ public sealed record LiveSnapshot(
     FatigueSnapshot Fatigue,
     string? FrontAppName,
     bool CaptureRunning,
-    bool ScreenLocked);
+    bool ScreenLocked,
+    string? StorageNotice = null);

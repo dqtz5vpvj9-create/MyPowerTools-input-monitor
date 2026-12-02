@@ -15,6 +15,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="InputMonitor.Core.Tests" />
     <PackageReference Include="MyPowerTools.ToolSdk" Version="0.2.0" />
     <PackageReference Include="MyPowerTools.Protocol" Version="0.2.0" />
     <PackageReference Include="MyPowerTools.Platform.Abstractions" Version="0.3.0" />

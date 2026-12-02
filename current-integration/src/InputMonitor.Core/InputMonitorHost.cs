@@ -24,8 +24,8 @@ public sealed class InputMonitorHost : IDisposable
     private readonly IInputCapture? _capture;
     private readonly IFrontAppTracker? _frontApp;
     private readonly IRestOverlay? _overlay;
-    private readonly Timer _drainTimer;
-    private readonly Timer _fatigueTimer;
+    private Timer? _drainTimer;
+    private Timer? _fatigueTimer;
     private readonly object _settingsGate = new();
     private readonly object _lifecycleGate = new();
     // Admission never takes the collection/database gate on native hook threads.
@@ -40,6 +40,11 @@ public sealed class InputMonitorHost : IDisposable
     private volatile bool _running;
     private bool _disposed;
     private bool _collectionClosed;
+    private readonly Queue<DaySummary> _unwrittenDays = new();
+    private readonly Queue<FrontAppSession> _unwrittenSessions = new();
+
+    private static bool IsStorageFailure(Exception error) =>
+        error is Microsoft.Data.Sqlite.SqliteException or IOException or UnauthorizedAccessException;
 
     public MonitorSettings Settings { get; }
     public AppCategoryMap Categories { get; }
@@ -57,12 +62,19 @@ public sealed class InputMonitorHost : IDisposable
         Categories = categories ?? new AppCategoryMap();
         Categories.ReplaceOverrides(Settings.CategoryOverrides);
         Categories.Changed += PersistSettings;
-        _database = new MonitorDatabase(Path.Combine(dataDirectory, "input-monitor.db"));
+        _database = MonitorDatabase.OpenHistory(dataDirectory);
         _repository = new EventRepository(_database, Categories);
         _aggregator = new MetricsAggregator();
-        _aggregator.RestoreInteractionBaseline(_repository.InteractionMinutes(EventRepository.DayString(DateTimeOffset.Now)));
-        _buffer = new EventBuffer(synchronizationGate: _collectionGate);
-        _buffer.OnFlush = FlushBuffer;
+        try
+        {
+            _aggregator.RestoreInteractionBaseline(_repository.InteractionMinutes(EventRepository.DayString(DateTimeOffset.Now)));
+            _repository.PurgeExpiredData(Settings.DataRetentionDays);
+        }
+        catch
+        {
+            _database.Dispose();
+            throw;
+        }
         _fatigue = new FatigueEngine(Settings)
         {
             OnShouldRemind = ShowRest,
@@ -70,7 +82,12 @@ public sealed class InputMonitorHost : IDisposable
         };
         if (_fatigue.SanitizedPersistedValue)
         {
-            PersistSettings();
+            try { PersistSettings(); }
+            catch (Exception ex) when (IsStorageFailure(ex))
+            {
+                MarkFatigueStateDirty();
+                Trace.TraceError($"InputMonitor could not persist sanitized settings: {ex}");
+            }
         }
         _capture = capture;
         _frontApp = frontApp;
@@ -96,7 +113,12 @@ public sealed class InputMonitorHost : IDisposable
                         session.WindowTitle = null;
                     }
 
-                    _repository.InsertAppSession(session);
+                    try { _repository.InsertAppSession(session); }
+                    catch (Exception ex) when (IsStorageFailure(ex))
+                    {
+                        _unwrittenSessions.Enqueue(session);
+                        Trace.TraceError($"InputMonitor session write failed: {ex}");
+                    }
                 }
             };
             _frontApp.Heartbeat += (_, now) =>
@@ -117,9 +139,8 @@ public sealed class InputMonitorHost : IDisposable
             };
         }
 
-        _drainTimer = new Timer(_ => Drain(), null, Timeout.Infinite, Timeout.Infinite);
-        _fatigueTimer = new Timer(_ => _fatigue.Tick(DateTimeOffset.Now, _frontApp?.ScreenLocked ?? false), null, Timeout.Infinite, Timeout.Infinite);
-        _repository.PurgeExpiredData(Settings.DataRetentionDays);
+        _buffer = new EventBuffer(synchronizationGate: _collectionGate);
+        _buffer.OnFlush = FlushBuffer;
     }
 
     public bool CaptureRunning => _running && (_capture?.IsRunning ?? false);
@@ -150,13 +171,28 @@ public sealed class InputMonitorHost : IDisposable
                 IsBackground = true,
                 Name = "InputMonitor.Consumer"
             };
-            _consumer.Start();
-            _capture?.UpdateTrackSampleDistance(Settings.TrackSampleDistance);
-            _capture?.Start();
-            _frontApp?.UpdateHeartbeatInterval(TimeSpan.FromSeconds(Settings.AppHeartbeatSeconds));
-            _frontApp?.Start();
-            _drainTimer.Change(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
-            _fatigueTimer.Change(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+            try
+            {
+                _consumer.Start();
+                _capture?.UpdateTrackSampleDistance(Settings.TrackSampleDistance);
+                _capture?.Start();
+                _frontApp?.UpdateHeartbeatInterval(TimeSpan.FromSeconds(Settings.AppHeartbeatSeconds));
+                _frontApp?.Start();
+                _drainTimer = new Timer(_ =>
+                {
+                    try { Drain(); }
+                    catch (Exception ex) when (IsStorageFailure(ex))
+                    {
+                        Trace.TraceError($"InputMonitor periodic persistence failed: {ex}");
+                    }
+                }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+                _fatigueTimer = new Timer(_ => _fatigue.Tick(DateTimeOffset.Now, _frontApp?.ScreenLocked ?? false), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+            }
+            catch
+            {
+                Stop();
+                throw;
+            }
         }
     }
 
@@ -170,25 +206,27 @@ public sealed class InputMonitorHost : IDisposable
             }
 
             _running = false;
-            _capture?.Stop();
-            _frontApp?.Stop();
-            lock (_admissionGate)
+            try
             {
-                _acceptingEvents = false;
+                StopProducers();
             }
-            _drainTimer.Change(Timeout.Infinite, Timeout.Infinite);
-            _fatigueTimer.Change(Timeout.Infinite, Timeout.Infinite);
-            if (!_lifetime.IsCancellationRequested)
+            finally
             {
-                _lifetime.Cancel();
-            }
+                _drainTimer?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                _fatigueTimer?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                _drainTimer = _fatigueTimer = null;
+                if (!_lifetime.IsCancellationRequested)
+                {
+                    _lifetime.Cancel();
+                }
 
-            // Cancellation wakes an idle reader; it still consumes accepted records
-            // before exiting. Join before the final flush, including an in-flight append.
-            _consumer?.Join();
-            _consumer = null;
-            _buffer.Flush();
-            Drain();
+                // Cancellation wakes an idle reader; it still consumes accepted records
+                // before exiting. Join before the final flush, including an in-flight append.
+                if (_consumer is { IsAlive: true }) _consumer.Join();
+                _consumer = null;
+                _buffer.Flush();
+                Drain();
+            }
         }
     }
 
@@ -221,21 +259,41 @@ public sealed class InputMonitorHost : IDisposable
                 {
                     _acceptingEvents = true;
                 }
-                _capture?.UpdateTrackSampleDistance(Settings.TrackSampleDistance);
-                _capture?.Start();
-                _frontApp?.Start();
+                try
+                {
+                    _capture?.UpdateTrackSampleDistance(Settings.TrackSampleDistance);
+                    _capture?.Start();
+                    _frontApp?.Start();
+                }
+                catch
+                {
+                    StopProducers();
+                    throw;
+                }
             }
             else
             {
-                _capture?.Stop();
-                _frontApp?.Stop();
-                lock (_admissionGate)
+                StopProducers();
+                lock (_collectionGate)
                 {
-                    _acceptingEvents = false;
+                    while (_events.Reader.TryRead(out var record)) ProcessRecord(record);
+                    _buffer.Flush();
+                    Drain();
                 }
-                _buffer.Flush();
-                Drain();
             }
+        }
+    }
+
+    private void StopProducers()
+    {
+        try
+        {
+            try { _capture?.Stop(); }
+            finally { _frontApp?.Stop(); }
+        }
+        finally
+        {
+            lock (_admissionGate) _acceptingEvents = false;
         }
     }
 
@@ -252,7 +310,7 @@ public sealed class InputMonitorHost : IDisposable
             _fatigue.Snapshot(),
             _frontApp?.CurrentSession?.AppName,
             CaptureRunning,
-            _frontApp?.ScreenLocked ?? false);
+            _frontApp?.ScreenLocked ?? false, _database.RecoveryNotice);
     }
 
     public EventRepository Repository => _repository;
@@ -261,8 +319,8 @@ public sealed class InputMonitorHost : IDisposable
     public object BuildStatsPayload(string? day, string grain) =>
         BuildStatsPayload(new StatsQuery { Day = day, Grain = grain });
 
-    public object BuildStatsPayload(StatsQuery query) =>
-        StatsPayloadBuilder.Build(_repository, Snapshot(), Settings.Clone(), ToMetrics, query);
+    public object BuildStatsPayload(StatsQuery query, CancellationToken cancellationToken = default) =>
+        StatsPayloadBuilder.Build(_repository, Snapshot(), Settings.Clone(), ToMetrics, query, cancellationToken);
 
     public void ApplySettings(MonitorSettings next)
     {
@@ -317,13 +375,14 @@ public sealed class InputMonitorHost : IDisposable
             lock (_collectionGate)
             {
                 _events.Writer.TryComplete();
-                _buffer.Dispose();
-                _drainTimer.Dispose();
-                _fatigueTimer.Dispose();
-                _collectionClosed = true;
-                _database.Dispose();
+                try { _buffer.Dispose(); }
+                finally
+                {
+                    _collectionClosed = true;
+                    _database.Dispose();
+                    _lifetime.Dispose();
+                }
             }
-            _lifetime.Dispose();
         }
     }
 
@@ -354,8 +413,7 @@ public sealed class InputMonitorHost : IDisposable
             {
                 if (_events.Reader.TryRead(out record))
                 {
-                    _aggregator.Process(record);
-                    _buffer.Append(record);
+                    ProcessRecord(record);
                 }
                 else if (_lifetime.IsCancellationRequested)
                 {
@@ -379,13 +437,16 @@ public sealed class InputMonitorHost : IDisposable
                 continue;
             }
 
-            var source = record.Kind switch
-            {
-                InputEventKind.KeyDown or InputEventKind.KeyUp or InputEventKind.FlagsChanged => FatigueActivitySource.Keyboard,
-                _ => FatigueActivitySource.Mouse
-            };
-            _fatigue.NotifyActivity(source);
         }
+    }
+
+    private void ProcessRecord(InputEventRecord record)
+    {
+        _aggregator.Process(record);
+        _buffer.Append(record);
+        var source = record.Kind is InputEventKind.KeyDown or InputEventKind.KeyUp or InputEventKind.FlagsChanged
+            ? FatigueActivitySource.Keyboard : FatigueActivitySource.Mouse;
+        _fatigue.NotifyActivity(source);
     }
 
     private void FlushBuffer(IReadOnlyList<InputEventRecord> batch)
@@ -394,15 +455,13 @@ public sealed class InputMonitorHost : IDisposable
         {
             if (!_collectionClosed)
             {
-                _repository.InsertEvents(batch);
-                _repository.InsertTrackPoints(batch);
+                _repository.InsertBatch(batch);
             }
         }
     }
 
     private void Drain()
     {
-        FlushFatigueState();
         lock (_collectionGate)
         {
             if (_collectionClosed)
@@ -410,6 +469,13 @@ public sealed class InputMonitorHost : IDisposable
                 return;
             }
 
+            FlushFatigueState();
+            while (_unwrittenSessions.TryPeek(out var session))
+            {
+                _repository.InsertAppSession(session);
+                _unwrittenSessions.Dequeue();
+            }
+            PersistPendingDays();
             foreach (var delta in _aggregator.DrainDeltas())
             {
                 if (delta.KeyCount == 0 &&
@@ -423,8 +489,18 @@ public sealed class InputMonitorHost : IDisposable
                     continue;
                 }
 
-                _repository.MergeDailyStats(delta.Day, delta);
+                _unwrittenDays.Enqueue(delta);
             }
+            PersistPendingDays();
+        }
+    }
+
+    private void PersistPendingDays()
+    {
+        while (_unwrittenDays.TryPeek(out var delta))
+        {
+            _repository.MergeDailyStats(delta.Day, delta);
+            _unwrittenDays.Dequeue();
         }
     }
 
@@ -436,7 +512,13 @@ public sealed class InputMonitorHost : IDisposable
         }
 
         _fatigue.BeginResting();
-        _overlay?.Show(Settings.RestDurationSeconds, _fatigue.Skip, _fatigue.RestDone);
+        try { _overlay?.Show(Settings.RestDurationSeconds, _fatigue.Skip, _fatigue.RestDone); }
+        catch (Exception error)
+        {
+            _fatigue.Skip();
+            Trace.TraceError($"InputMonitor could not show the rest overlay: {error}");
+            return;
+        }
         if (_overlay is null)
         {
             _fatigue.RestDone();
@@ -449,15 +531,14 @@ public sealed class InputMonitorHost : IDisposable
         lock (_collectionGate)
         {
             _buffer.Flush();
-            // Stop admission only while discarding the queue, never during SQLite
-            // work. This also bounds clear if producers are continuously active.
-            lock (_admissionGate)
-            {
-                while (_events.Reader.TryRead(out _))
-                {
-                }
-            }
+            // The collection gate excludes other readers. Capture a queue boundary so
+            // a large backlog can be discarded without blocking the native hook thread.
+            var accepted = _events.Reader.Count;
             _repository.ClearAllData();
+            for (var index = 0; index < accepted; index++) _events.Reader.TryRead(out _);
+            _buffer.Discard();
+            _unwrittenDays.Clear();
+            _unwrittenSessions.Clear();
             _aggregator.Reset(EventRepository.DayString(DateTimeOffset.Now));
         }
     }
@@ -474,7 +555,12 @@ public sealed class InputMonitorHost : IDisposable
     {
         if (Interlocked.Exchange(ref _fatigueStateDirty, 0) == 1)
         {
-            WriteSettings();
+            try { WriteSettings(); }
+            catch
+            {
+                MarkFatigueStateDirty();
+                throw;
+            }
         }
     }
 

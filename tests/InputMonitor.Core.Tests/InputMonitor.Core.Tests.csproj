@@ -13,6 +13,8 @@
     <PackageReference Include="xunit" Version="2.5.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.5.3" PrivateAssets="all" />
     <ProjectReference Include="../../current-integration/src/InputMonitor.Core/InputMonitor.Core.csproj" />
+    <ProjectReference Include="../../current-integration/src/InputMonitor.Surface/InputMonitor.Surface.csproj" />
+    <ProjectReference Include="../../current-integration/src/InputMonitor.MyPowerTools/InputMonitor.MyPowerTools.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

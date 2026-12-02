@@ -14,7 +14,8 @@ internal sealed class WindowsFrontAppTracker : IFrontAppTracker
     private Timer? _heartbeat;
     private TimeSpan _interval;
     private FrontAppSession? _current;
-    private bool _screenLocked;
+    private volatile bool _screenLocked;
+    private long _generation;
     private bool _running;
 
     public WindowsFrontAppTracker(AppCategoryMap categories, TimeSpan? heartbeatInterval = null)
@@ -40,38 +41,41 @@ internal sealed class WindowsFrontAppTracker : IFrontAppTracker
 
     public void Start()
     {
-        if (!OperatingSystem.IsWindows() || _running)
+        lock (_gate)
         {
-            return;
+            if (!OperatingSystem.IsWindows() || _running) return;
+            var generation = ++_generation;
+            _running = true;
+            _screenLocked = IsWorkstationLocked();
+            SwitchToForeground(DateTimeOffset.Now);
+            _heartbeat = new Timer(_ =>
+            {
+                lock (_gate)
+                {
+                    if (_running && generation == _generation) Pulse();
+                }
+            }, null, _interval, _interval);
         }
-
-        _running = true;
-        SwitchToForeground(DateTimeOffset.Now);
-        _heartbeat = new Timer(_ => Pulse(), null, _interval, _interval);
     }
 
     public void Stop()
     {
-        if (!_running)
-        {
-            return;
-        }
-
-        _running = false;
-        _heartbeat?.Dispose();
-        _heartbeat = null;
         lock (_gate)
         {
+            if (!_running) return;
+            _running = false;
+            _heartbeat?.Dispose();
+            _heartbeat = null;
             EndCurrentLocked(DateTimeOffset.Now);
         }
     }
 
     public void UpdateHeartbeatInterval(TimeSpan interval)
     {
-        _interval = interval;
-        if (_heartbeat is not null)
+        lock (_gate)
         {
-            _heartbeat.Change(interval, interval);
+            _interval = interval;
+            _heartbeat?.Change(interval, interval);
         }
     }
 
@@ -183,16 +187,22 @@ internal sealed class WindowsFrontAppTracker : IFrontAppTracker
         }
 
         _titleBuffer.Clear();
-        var length = GetWindowText(hwnd, _titleBuffer, _titleBuffer.Capacity);
-        var title = length > 0 ? _titleBuffer.ToString() : null;
         GetWindowThreadProcessId(hwnd, out var processId);
+        if (processId == Environment.ProcessId)
+        {
+            // GetWindowText sends WM_GETTEXT synchronously to our own windows.
+            try { InternalGetWindowText(hwnd, _titleBuffer, _titleBuffer.Capacity); }
+            catch (EntryPointNotFoundException) { _titleBuffer.Clear(); }
+        }
+        else GetWindowText(hwnd, _titleBuffer, _titleBuffer.Capacity);
+        var title = _titleBuffer.Length == 0 ? null : _titleBuffer.ToString();
         try
         {
             using var process = System.Diagnostics.Process.GetProcessById((int)processId);
             var name = process.ProcessName;
             var path = process.MainModule?.FileName;
             var bundle = string.IsNullOrWhiteSpace(path) ? name : Path.GetFileName(path);
-            return (bundle.ToLowerInvariant(), string.IsNullOrWhiteSpace(process.MainWindowTitle) ? name : process.ProcessName, title);
+            return (bundle.ToLowerInvariant(), name, title);
         }
         catch
         {
@@ -217,6 +227,9 @@ internal sealed class WindowsFrontAppTracker : IFrontAppTracker
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(nint hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int InternalGetWindowText(nint hwnd, StringBuilder buffer, int capacity);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
