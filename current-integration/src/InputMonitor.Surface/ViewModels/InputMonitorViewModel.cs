@@ -456,7 +456,7 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
                 args["category"] = SelectedCategory.Id;
             }
 
-            var response = await ExecuteAsync("input-monitor.stats", args, cancellationToken).ConfigureAwait(false);
+            var response = await ExecuteAsync("input-monitor.stats", args, cancellationToken, boundWait: true).ConfigureAwait(false);
             if (generation != Volatile.Read(ref _refreshGeneration))
             {
                 return;
@@ -469,7 +469,13 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
 
             using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(response.Output) ? "{}" : response.Output);
             var root = document.RootElement.Clone();
-            await RunOnUiAsync(() => Apply(root)).ConfigureAwait(false);
+            await RunOnUiAsync(() =>
+            {
+                if (generation == Volatile.Read(ref _refreshGeneration) && !cancellationToken.IsCancellationRequested)
+                {
+                    Apply(root);
+                }
+            }).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -483,7 +489,15 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
 
             await RunOnUiAsync(() =>
             {
-                SetProductState(ToolSurfaceState.Ready, exception.Message);
+                if (generation != Volatile.Read(ref _refreshGeneration) || cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                StatusText = "统计读取失败";
+                SetProductState(ToolSurfaceState.Failed, exception is OperationCanceledException or TimeoutException
+                    ? "读取输入统计超时，请重试。"
+                    : "暂时无法读取输入统计。请确认输入监控模块已启用，然后重试。");
             }).ConfigureAwait(false);
         }
     }
@@ -928,11 +942,12 @@ public sealed class InputMonitorViewModel : ToolSurfacePageViewModel, IDisposabl
         return result;
     }
 
-    private async Task<CommandExecutionResult> ExecuteAsync(string commandId, JsonObject args, CancellationToken cancellationToken)
+    private async Task<CommandExecutionResult> ExecuteAsync(string commandId, JsonObject args, CancellationToken cancellationToken, bool boundWait = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
-        return await _context.ExecuteCommandAsync(commandId, args, deadline.Token).ConfigureAwait(false);
+        var command = _context.ExecuteCommandAsync(commandId, args, deadline.Token);
+        return await (boundWait ? command.WaitAsync(deadline.Token) : command).ConfigureAwait(false);
     }
 
     private static async Task RunOnUiAsync(Action action)
